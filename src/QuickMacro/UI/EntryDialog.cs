@@ -17,6 +17,7 @@ public sealed class EntryDialog : Form
     private readonly ComboBox _shortcutAction = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
     private readonly CheckBox _minimizeToTray = new() { Text = "Hide app in QuickMacro’s tray when minimized", AutoSize = true };
     private ShortcutBinding? _shortcut;
+    public event Action<bool>? RecordingChanged;
     private bool _recording;
     private readonly Guid _id;
     public LauncherEntry? Entry { get; private set; }
@@ -46,8 +47,8 @@ public sealed class EntryDialog : Form
 
         table.Controls.Add(new Label { Text = "Global shortcut", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 7);
         var shortcutPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, BackColor = this.BackColor };
-        var record = StyleButton(new Button { Text = "Set shortcut", AutoSize = true }); record.Click += (_, _) => { _recording = true; _shortcutLabel.Text = "Press a key combination"; Focus(); };
-        var clear = StyleButton(new Button { Text = "Clear", AutoSize = true }); clear.Click += (_, _) => { _shortcut = null; _shortcutLabel.Text = "Not set"; };
+        var record = StyleButton(new Button { Text = "Set shortcut", AutoSize = true }); record.Click += (_, _) => { _recording = true; RecordingChanged?.Invoke(true); _shortcutLabel.Text = "Press a key combination"; Focus(); };
+        var clear = StyleButton(new Button { Text = "Clear", AutoSize = true }); clear.Click += (_, _) => { _recording = false; RecordingChanged?.Invoke(false); _shortcut = null; _shortcutLabel.Text = "Not set"; };
         shortcutPanel.Controls.Add(record); shortcutPanel.Controls.Add(clear); shortcutPanel.Controls.Add(_shortcutLabel); shortcutPanel.Controls.Add(_windowsModifier); table.Controls.Add(shortcutPanel, 1, 7); table.SetColumnSpan(shortcutPanel, 3);
 
         _shortcutAction.Items.AddRange(["Always launch a new instance", "Launch / minimize / restore", "Launch, or close if open"]);
@@ -174,7 +175,7 @@ public sealed class EntryDialog : Form
         var binding = new ShortcutBinding { Control = e.Control, Alt = e.Alt, Shift = e.Shift, Windows = _windowsModifier.Checked, Key = e.KeyCode };
         var error = ShortcutRules.Validate(binding);
         if (error is not null) { MessageBox.Show(this, error, "Invalid shortcut", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-        _shortcut = binding; _recording = false; UpdateShortcutLabel();
+        _shortcut = binding; _recording = false; RecordingChanged?.Invoke(false); UpdateShortcutLabel();
     }
 
     private void UpdateShortcutLabel() => _shortcutLabel.Text = _shortcut?.ToString() ?? "Not set";

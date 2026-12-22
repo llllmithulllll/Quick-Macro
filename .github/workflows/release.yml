@@ -1,54 +1,261 @@
-name: Build and publish Windows release
+name: QuickMacro Windows CI/CD
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    name: Test and package Windows x64
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      artifact: ${{ steps.version.outputs.artifact }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
-      - name: Check out source
+      - name: Check out exact source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Install .NET 8 SDK
+      - name: Set up .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
 
-      - name: Restore
-        run: dotnet restore QuickMacro.sln
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-x64-net8-${{ hashFiles('**/*.csproj', '**/packages.lock.json', '**/Directory.Packages.props', '**/NuGet.Config') }}
 
-      - name: Build
-        run: dotnet build QuickMacro.sln --configuration Release --no-restore
-
-      - name: Run tests
-        run: dotnet test tests/QuickMacro.Tests/QuickMacro.Tests.csproj --configuration Release --no-build --no-restore
-
-      - name: Publish self-contained WinUI 3 x64 app
+      - name: Compute build identity
+        id: version
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}".TrimStart('v')
-          dotnet publish src/QuickMacro.WinUI/QuickMacro.WinUI.csproj `
-            --configuration Release `
-            --runtime win-x64 `
-            --self-contained true `
-            "-p:Version=$version" `
-            "-p:InformationalVersion=$version" `
-            --output artifacts/release
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+              throw 'Expected a version tag such as v1.0.1 or v1.0.1-beta.1.'
+            }
+            $tag = $env:GITHUB_REF_NAME
+            $version = $tag.Substring(1)
+            $prerelease = ($version.Contains('-')).ToString().ToLowerInvariant()
+          } else {
+            [xml]$project = Get-Content src/QuickMacro.WinUI/QuickMacro.WinUI.csproj -Raw
+            $prefix = $project.Project.PropertyGroup.VersionPrefix
+            $version = "$prefix-ci.$env:GITHUB_RUN_NUMBER.$env:GITHUB_RUN_ATTEMPT"
+            $tag = "ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            $prerelease = 'true'
+          }
+          $packageName = "QuickMacro-v$version-win-x64"
+          $artifact = "$packageName-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "artifact=$artifact" >> $env:GITHUB_OUTPUT
+          "package_name=$packageName" >> $env:GITHUB_OUTPUT
+          "prerelease=$prerelease" >> $env:GITHUB_OUTPUT
 
-      - name: Create ZIP containing the complete app
+      - name: Build and run regression tests
         shell: pwsh
-        run: Compress-Archive -Path artifacts/release/* -DestinationPath "artifacts/QuickMacro-${{ github.ref_name }}-win-x64.zip" -Force
+        run: |
+          dotnet test tests/QuickMacro.Tests/QuickMacro.Tests.csproj -c Release --logger "trx;LogFileName=QuickMacro.Tests.trx" --results-directory artifacts/test-results
+          if ($LASTEXITCODE -ne 0) { throw "Tests failed ($LASTEXITCODE)." }
 
-      - name: Create GitHub release and attach executable
-        uses: softprops/action-gh-release@v2
+      - name: Preserve test report
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: QuickMacro ${{ github.ref_name }}
-          body_path: CHANGELOG.md
-          prerelease: ${{ contains(github.ref_name, '-beta') }}
-          files: artifacts/QuickMacro-${{ github.ref_name }}-win-x64.zip
+          name: test-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/test-results/*.trx
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Publish self-contained WinUI x64 app
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ./packaging/Publish-Windows.ps1 -Version $env:BUILD_VERSION
+          if (-not (Test-Path artifacts/publish/win-x64/QuickMacro.exe -PathType Leaf)) {
+            throw 'QuickMacro.exe is missing from the publish folder.'
+          }
+          if (-not (Test-Path artifacts/publish/win-x64/coreclr.dll -PathType Leaf)) {
+            throw 'The .NET runtime is missing from the self-contained publish folder.'
+          }
+
+      - name: Package portable ZIP and installer EXE
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+          PACKAGE_NAME: ${{ steps.version.outputs.package_name }}
+        run: |
+          $package = New-Item -ItemType Directory -Path artifacts/dist -Force
+          $zip = Join-Path $package.FullName "$env:PACKAGE_NAME.zip"
+          Compress-Archive -Path artifacts/publish/win-x64/* -DestinationPath $zip -CompressionLevel Optimal
+
+          $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $iscc = if ($compiler) { $compiler.Source } else {
+            Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          }
+          if (-not (Test-Path $iscc -PathType Leaf)) {
+            throw 'Inno Setup 6 is missing from the Windows runner.'
+          }
+          $installerName = "QuickMacro-Setup-v$env:BUILD_VERSION-win-x64"
+          & $iscc "-dAppVersion=$env:BUILD_VERSION" "-o$($package.FullName)" "-f$installerName" packaging/QuickMacro.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed ($LASTEXITCODE)." }
+
+          $installer = Join-Path $package.FullName "$installerName.exe"
+          foreach ($file in @($zip, $installer)) {
+            if (-not (Test-Path $file -PathType Leaf) -or (Get-Item $file).Length -eq 0) {
+              throw "Package missing or empty: $file"
+            }
+          }
+          Push-Location $package.FullName
+          try {
+            Get-Item -LiteralPath $zip, $installer | Sort-Object Name | ForEach-Object {
+              $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            } | Set-Content -Path SHA256SUMS.txt -Encoding ascii
+          } finally { Pop-Location }
+
+      - name: Write changes and commit information
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $notes = @(
+            "## QuickMacro v$env:BUILD_VERSION",
+            "",
+            "Built from commit: $env:GITHUB_SHA",
+            "",
+            "Automated Windows x64 build. Unit tests and packaging passed.",
+            "",
+            "### Changes",
+            ""
+          )
+          $validBefore = $env:BEFORE_SHA -match '^[0-9a-f]{40}$' -and $env:BEFORE_SHA -notmatch '^0+$'
+          if ($validBefore) {
+            git merge-base --is-ancestor $env:BEFORE_SHA $env:GITHUB_SHA
+            $validBefore = $LASTEXITCODE -eq 0
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $notes += 'See the source CHANGELOG.md and generated GitHub release notes.'
+          } elseif ($validBefore) {
+            $notes += git log --format='- %s (%h)' --max-count=50 "$env:BEFORE_SHA..${env:GITHUB_SHA}"
+          } else {
+            $notes += git log -1 --format='- %s (%h)' $env:GITHUB_SHA
+          }
+          $notes += @('', 'The installer and portable app are unsigned; Windows SmartScreen may display a warning.', 'The installer includes required runtime files; the portable ZIP must be extracted as a complete folder.')
+          if ($env:GITHUB_REF -eq 'refs/heads/main' -and $env:GITHUB_EVENT_NAME -eq 'push') {
+            $notes += '<!-- quickmacro-managed-ci -->'
+          }
+          $notes | Set-Content artifacts/dist/release-notes.md -Encoding utf8
+
+      - name: Upload installer, app ZIP, checksums and notes
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: artifacts/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Build summary
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          '### QuickMacro packages' >> $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem artifacts/dist -File | ForEach-Object {
+            "- $($_.Name) ($([math]::Round($_.Length / 1MB, 2)) MB)" >> $env:GITHUB_STEP_SUMMARY
+          }
+
+  release:
+    name: Publish successful build to GitHub Releases
+    needs: build
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: dist
+
+      - name: Validate checksums before release
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS.txt
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_VERSION: ${{ needs.build.outputs.version }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          assets=(dist/*.exe dist/*.zip dist/SHA256SUMS.txt)
+          args=("$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "QuickMacro v$BUILD_VERSION")
+          if [[ "$PRERELEASE" == true ]]; then
+            args+=(--prerelease --latest=false)
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tagged_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+            if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Version tag changed after the build."
+              exit 1
+            fi
+            args+=(--verify-tag --generate-notes --notes "$(cat dist/release-notes.md)")
+          else
+            args+=(--notes-file dist/release-notes.md)
+          fi
+          # Existing version releases are never overwritten. CI tags are unique per attempt.
+          if status=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$status" == true ]]; then
+              echo "::error::An incomplete draft already exists for $RELEASE_TAG. Review it before rerunning."
+              exit 1
+            fi
+            echo "Release $RELEASE_TAG already exists; leaving its assets unchanged."
+            exit 0
+          fi
+          gh release create "${args[@]}"
+
+      - name: Prune older managed CI prereleases
+        if: github.ref == 'refs/heads/main' && vars.QUICKMACRO_PRUNE_CI == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -rs --arg current "$CURRENT_TAG" '
+              add | map(select(
+                .prerelease == true and .draft == false and .immutable != true and
+                .author.login == "github-actions[bot]" and
+                (.tag_name | test("^ci-[0-9]+-[0-9]+$")) and
+                ((.body // "") | contains("<!-- quickmacro-managed-ci -->"))
+              )) | sort_by(.published_at) | reverse | .[10:][] |
+              select(.tag_name != $current) | .tag_name
+            ' > "$RUNNER_TEMP/old-ci-tags"
+          while IFS= read -r tag; do
+            gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+          done < "$RUNNER_TEMP/old-ci-tags"

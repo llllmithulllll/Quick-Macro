@@ -22,6 +22,7 @@ public sealed class WorkspaceDialog : Form
     private Label _selectionInfo = null!;
     private Button _arrangeButton = null!;
     private ShortcutBinding? _shortcut;
+    public event Action<bool>? RecordingChanged;
     private bool _recording;
     private readonly Guid _id;
     private readonly IReadOnlyList<LauncherEntry> _entries;
@@ -77,8 +78,8 @@ public sealed class WorkspaceDialog : Form
         shortcutPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 24)); shortcutPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 38)); shortcutPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 24)); shortcutPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         shortcutPanel.Controls.Add(new Label { Text = "Global shortcut", Dock = DockStyle.Fill, ForeColor = Color.FromArgb(75, 89, 109), TextAlign = ContentAlignment.MiddleLeft }, 0, 0);
         var shortcutButtons = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty };
-        var record = Button("Set shortcut"); record.Click += (_, _) => { _recording = true; _shortcutLabel.Text = "Press a key combination"; Focus(); };
-        var clear = Button("Clear"); clear.Click += (_, _) => { _shortcut = null; UpdateShortcutLabel(); };
+        var record = Button("Set shortcut"); record.Click += (_, _) => { _recording = true; RecordingChanged?.Invoke(true); _shortcutLabel.Text = "Press a key combination"; Focus(); };
+        var clear = Button("Clear"); clear.Click += (_, _) => { _recording = false; RecordingChanged?.Invoke(false); _shortcut = null; UpdateShortcutLabel(); };
         shortcutButtons.Controls.Add(record); shortcutButtons.Controls.Add(clear); shortcutButtons.Controls.Add(_shortcutLabel);
         _shortcutLabel.Margin = new Padding(9, 8, 8, 0);
         shortcutPanel.Controls.Add(shortcutButtons, 0, 1);
@@ -87,8 +88,10 @@ public sealed class WorkspaceDialog : Form
         var repeatPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty };
         repeatPanel.Controls.Add(new Label { Text = "Shortcut again", AutoSize = true, ForeColor = Color.FromArgb(75, 89, 109), Margin = new Padding(2, 5, 8, 0) });
         repeatPanel.Controls.Add(_repeatAction);
-        _repeatAction.SelectedIndexChanged += (_, _) => _repeatAction.Enabled = _openOnNewDesktop.Checked || _repeatAction.SelectedIndex != 3;
-        _openOnNewDesktop.CheckedChanged += (_, _) => _repeatAction.Enabled = _openOnNewDesktop.Checked || _repeatAction.SelectedIndex != 3;
+        void EnsureRepeatAction() { if (!_openOnNewDesktop.Checked && _repeatAction.SelectedIndex == 3) _repeatAction.SelectedIndex = 0; }
+        _repeatAction.SelectedIndexChanged += (_, _) => EnsureRepeatAction();
+        _openOnNewDesktop.CheckedChanged += (_, _) => EnsureRepeatAction();
+        EnsureRepeatAction();
         shortcutPanel.Controls.Add(repeatPanel, 0, 3);
 
         fields.Controls.Add(namePanel, 0, 0); fields.Controls.Add(shortcutPanel, 1, 0);
@@ -205,7 +208,9 @@ public sealed class WorkspaceDialog : Form
             : ResolveEntry(item) is { } current && current.TargetType == entry.TargetType && string.Equals(current.TargetPath, entry.TargetPath, StringComparison.OrdinalIgnoreCase));
         if (duplicated) { MessageBox.Show(this, "This app is already in the workspace."); return; }
         var item = new WorkspaceItem { EntryId = existing?.Id ?? Guid.Empty, Target = existing is null ? CloneEntry(entry) : null, Width = 100, Height = 100 };
-        _workspaceItems.Add(item); RefreshAvailableApps(); AutoArrange(); _canvas.SelectItem(item);
+        if (_workspaceItems.Count >= 144) { MessageBox.Show(this, "Layout full."); return; }
+        WorkspaceLayout.Add(_workspaceItems, item);
+        RefreshAvailableApps(); RefreshCanvas(); _canvas.SelectItem(item);
     }
 
     private static LauncherEntry CloneEntry(LauncherEntry entry) => new() { Name = entry.Name, TargetPath = entry.TargetPath, Arguments = entry.Arguments, WorkingDirectory = entry.WorkingDirectory, TargetType = entry.TargetType, ShortcutAction = ShortcutAction.Launch, Enabled = true };
@@ -230,17 +235,7 @@ public sealed class WorkspaceDialog : Form
     private void RefreshCanvas() => _canvas?.Invalidate();
     private void AutoArrange()
     {
-        if (_workspaceItems.Count == 0) return;
-        var columns = (int)Math.Ceiling(Math.Sqrt(_workspaceItems.Count));
-        var rows = (int)Math.Ceiling(_workspaceItems.Count / (double)columns);
-        for (var i = 0; i < _workspaceItems.Count; i++)
-        {
-            var column = i % columns; var row = i / columns;
-            var left = column * 100 / columns; var right = (column + 1) * 100 / columns;
-            var top = row * 100 / rows; var bottom = (row + 1) * 100 / rows;
-            _workspaceItems[i].X = left; _workspaceItems[i].Y = top;
-            _workspaceItems[i].Width = right - left; _workspaceItems[i].Height = bottom - top;
-        }
+        WorkspaceLayout.Arrange(_workspaceItems);
         _canvas.Invalidate(); UpdateSelectionInfo();
     }
 
@@ -265,7 +260,7 @@ public sealed class WorkspaceDialog : Form
         var binding = new ShortcutBinding { Control = e.Control, Alt = e.Alt, Shift = e.Shift, Windows = _windowsModifier.Checked, Key = e.KeyCode };
         var error = ShortcutRules.Validate(binding);
         if (error is not null) { MessageBox.Show(this, error, "Invalid shortcut", MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-        _shortcut = binding; _recording = false; UpdateShortcutLabel();
+        _shortcut = binding; _recording = false; RecordingChanged?.Invoke(false); UpdateShortcutLabel();
     }
     private void UpdateShortcutLabel() => _shortcutLabel.Text = _shortcut?.ToString() ?? "Not set";
     private void SaveWorkspace()

@@ -10,6 +10,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>QuickMacro</AssemblyName>
+    <VersionPrefix>1.0.0</VersionPrefix>
     <RootNamespace>QuickMacro.WinUI</RootNamespace>
     <ApplicationIcon>Assets\QuickMacro.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>

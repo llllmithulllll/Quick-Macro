@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased — stability, performance and delivery
+
+### Fixed
+- Prevent repeated hotkey activation, surface registration conflicts, and reject conflicting app/workspace shortcuts.
+- Restore hidden windows through the WinUI tray and on shutdown; guard against overlapping workspace actions and unverified desktop closure.
+- Preserve useful configuration data on malformed input, validate IDs, and reject invalid workspace layouts.
+- Improve layout editor dragging/resizing and prevent invalid edits from changing saved shortcuts.
+
+### Improved
+- Discover installed apps off the UI thread, scan shortcuts once, and cache process-path lookups during a window scan.
+- Track only observable active processes for duplicate-launch prevention and start workspace apps before waiting for their windows.
+- Split WinUI source by feature and document the code map for targeted development.
+
+- Limit repeat actions to placed session windows and require shell IDs for browser app matching.
+- Reuse layout visuals while dragging, fill vacant tiles, and keep unchanged global shortcuts registered.
+- Roll back failed saves and provide a manual stable-release check in WinUI settings.
+
+### Delivery
+- Cache NuGet packages and add opt-in retention for managed CI prereleases.
+- Build and test automatically on each push; publish a Windows x64 installer EXE, complete portable ZIP, SHA-256 checksums and commit notes.
+- Publish successful main-branch builds as prereleases; preserve intentional version-tag releases.
+- Correct the local installer publish target to use the primary WinUI app.
+
+Windows integration and performance benchmarking are still required before a stable release.
+
 ## v1.0.0-beta.3 — 2026-10-14
 
 ### Added

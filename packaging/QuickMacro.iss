@@ -1,5 +1,7 @@
 #define AppName "QuickMacro"
-#define AppVersion "1.0.0"
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
 #define AppExe "QuickMacro.exe"
 
 [Setup]

@@ -6,39 +6,86 @@ namespace QuickMacro.Services;
 
 public sealed class LauncherService
 {
-    private readonly HashSet<string> _running = new(StringComparer.OrdinalIgnoreCase);
+    // Only track live, observable processes when duplicate prevention is enabled.
+    private readonly Dictionary<string, Process> _running = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<Guid> _inFlight = [];
+    private bool _stopping;
 
-    public async Task LaunchAsync(LauncherEntry entry, bool preventDuplicates, bool forceLaunch = false)
+    public Task LaunchAsync(LauncherEntry entry, bool preventDuplicates, bool forceLaunch = false)
     {
-        await Task.Run(() =>
+        lock (_inFlight)
+            if (_stopping || !_inFlight.Add(entry.Id)) return Task.CompletedTask;
+        return Task.Run(() =>
         {
-            if (!forceLaunch && WindowActionService.TryApply(entry)) return;
-            if (entry.TargetType is LauncherTargetType.FilePath or LauncherTargetType.BrowserAppShortcut && !File.Exists(entry.TargetPath)) throw new FileNotFoundException($"Could not find {entry.Name}. Check its path and edit the entry.", entry.TargetPath);
-            // Don't re-enumerate the AppsFolder here. Its COM item collection can
-            // change while Windows updates Store apps and may throw an index error.
-            // Launch the saved AUMID directly; Windows will report if it is invalid.
-            var key = entry.TargetType switch
+            try { Launch(entry, preventDuplicates, forceLaunch); }
+            finally
             {
-                LauncherTargetType.StoreApp => "store:" + entry.TargetPath,
-                LauncherTargetType.WebsiteUrl => "url:" + entry.TargetPath,
-                _ => Path.GetFullPath(entry.TargetPath)
-            };
-            lock (_running)
-            {
-                if (preventDuplicates && _running.Contains(key)) return;
-                var start = entry.TargetType == LauncherTargetType.StoreApp
-                    ? new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"), $"shell:AppsFolder\\{entry.TargetPath}") { UseShellExecute = true }
-                    : entry.TargetType == LauncherTargetType.WebsiteUrl
-                    ? new ProcessStartInfo(entry.TargetPath) { UseShellExecute = true }
-                    : new ProcessStartInfo(entry.TargetPath) { Arguments = entry.Arguments, UseShellExecute = true };
-                if (!string.IsNullOrWhiteSpace(entry.WorkingDirectory)) start.WorkingDirectory = entry.WorkingDirectory;
-                var process = Process.Start(start) ?? throw new InvalidOperationException($"Windows did not start {entry.Name}.");
-                _running.Add(key);
-                if (preventDuplicates)
-                    _ = Task.Run(async () => { try { await process.WaitForExitAsync(); } catch { } finally { lock (_running) _running.Remove(key); process.Dispose(); } });
-                else process.Dispose();
+                lock (_inFlight)
+                {
+                    _inFlight.Remove(entry.Id);
+                    if (_stopping) WindowActionService.RestoreAllHiddenWindows();
+                }
             }
         });
+    }
+
+    public void StopAndRestoreWindows()
+    {
+        lock (_inFlight) _stopping = true;
+        WindowActionService.RestoreAllHiddenWindows();
+    }
+
+    private void Launch(LauncherEntry entry, bool preventDuplicates, bool forceLaunch)
+    {
+        var validation = ShortcutRules.ValidateEntry(entry);
+        if (validation is not null) throw new InvalidOperationException(validation);
+        if (!forceLaunch && WindowActionService.TryApply(entry)) return;
+        var isFile = entry.TargetType is LauncherTargetType.FilePath or LauncherTargetType.BrowserAppShortcut;
+        var target = isFile ? Environment.ExpandEnvironmentVariables(entry.TargetPath) : entry.TargetPath;
+        if (isFile && !File.Exists(target))
+            throw new FileNotFoundException($"Could not find {entry.Name}. Check its path and edit the entry.", target);
+
+        var track = preventDuplicates && !forceLaunch && isFile;
+        var key = track ? Path.GetFullPath(target) : null;
+        var start = entry.TargetType == LauncherTargetType.StoreApp
+            ? new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                $"shell:AppsFolder\\{target}") { UseShellExecute = true }
+            : new ProcessStartInfo(target) { Arguments = isFile ? entry.Arguments ?? "" : "", UseShellExecute = true };
+        if (isFile && !string.IsNullOrWhiteSpace(entry.WorkingDirectory))
+            start.WorkingDirectory = Environment.ExpandEnvironmentVariables(entry.WorkingDirectory);
+
+        if (!track)
+        {
+            // Shell activation can succeed without handing back a process (URLs, shortcuts).
+            Process.Start(start)?.Dispose();
+            return;
+        }
+        lock (_running)
+        {
+            if (_running.TryGetValue(key!, out var existing))
+            {
+                if (!existing.HasExited) return;
+            }
+            var process = Process.Start(start);
+            if (process is null) return;
+            _running[key!] = process;
+            _ = ObserveExitAsync(key!, process);
+        }
+    }
+
+    private async Task ObserveExitAsync(string key, Process process)
+    {
+        try { await process.WaitForExitAsync().ConfigureAwait(false); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        finally
+        {
+            lock (_running)
+            {
+                if (_running.TryGetValue(key, out var current) && ReferenceEquals(current, process))
+                    _running.Remove(key);
+                process.Dispose();
+            }
+        }
     }
 }
 
