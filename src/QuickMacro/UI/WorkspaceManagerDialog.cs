@@ -8,6 +8,7 @@ public sealed class WorkspaceManagerDialog : Form
     private readonly List<Workspace> _workspaces;
     private readonly IReadOnlyList<LauncherEntry> _entries;
     public IReadOnlyList<Workspace> Workspaces => _workspaces;
+    public event Action<bool>? RecordingChanged;
     public event Action<IReadOnlyList<Workspace>>? WorkspacesChanged;
 
     public WorkspaceManagerDialog(IEnumerable<Workspace> workspaces, IReadOnlyList<LauncherEntry> entries)
@@ -34,7 +35,9 @@ public sealed class WorkspaceManagerDialog : Form
     private void Edit(Workspace? selected)
     {
         using var dialog = new WorkspaceDialog(selected, _entries);
-        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Workspace is null) return;
+        dialog.RecordingChanged += active => RecordingChanged?.Invoke(active);
+        try { if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Workspace is null) return; }
+        finally { RecordingChanged?.Invoke(false); }
         var edited = dialog.Workspace;
         if (edited.Enabled && edited.Shortcut is not null && _entries.Any(entry => entry.Enabled && entry.Shortcut?.Equals(edited.Shortcut) == true)) { MessageBox.Show(this, "An enabled app already uses this shortcut.", "Duplicate shortcut", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
         if (edited.Enabled && _workspaces.Any(workspace => workspace.Id != edited.Id && workspace.Enabled && workspace.Shortcut?.Equals(edited.Shortcut) == true)) { MessageBox.Show(this, "Another enabled workspace already uses this shortcut.", "Duplicate shortcut", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }

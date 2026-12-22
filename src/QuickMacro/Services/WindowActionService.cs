@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using QuickMacro.Models;
 
@@ -6,31 +5,89 @@ namespace QuickMacro.Services;
 
 public static class WindowActionService
 {
-    public sealed record HiddenWindow(Guid EntryId, string EntryName, string WindowTitle, IntPtr Handle);
+    public sealed record HiddenWindow(Guid EntryId, string EntryName, string WindowTitle, IntPtr Handle, uint ProcessId);
     public sealed record WindowSnapshot(IntPtr Handle, Rectangle Bounds, string Title, bool IsMinimized);
 
-    public static IReadOnlyList<IntPtr> FindMatchingWindows(LauncherEntry entry)
-        => FindMatchingWindowSnapshots(entry).Select(snapshot => snapshot.Handle).ToArray();
-
-    public static IReadOnlyList<WindowSnapshot> FindMatchingWindowSnapshots(LauncherEntry entry)
+    internal sealed record Target(string? Path, string? AppId)
     {
-        if (entry.TargetType == LauncherTargetType.WebsiteUrl) return [];
-        var executablePath = entry.TargetType is LauncherTargetType.FilePath or LauncherTargetType.BrowserAppShortcut ? ResolveExecutablePath(entry.TargetPath) : null;
-        var shortcutAppId = entry.TargetType == LauncherTargetType.BrowserAppShortcut ? GetShortcutAppUserModelId(entry.TargetPath) : null;
-        var windows = new List<WindowSnapshot>();
-        EnumWindows((handle, _) =>
+        public static Target Resolve(LauncherEntry entry) => entry.TargetType switch
         {
-            if (IsWindowVisible(handle) && (MatchesTarget(handle, entry, executablePath, shortcutAppId)
-                || entry.TargetType == LauncherTargetType.StoreApp && MatchesStoreAppChild(handle, entry.TargetPath)
-                || entry.TargetType == LauncherTargetType.BrowserAppShortcut && !string.IsNullOrWhiteSpace(shortcutAppId) && MatchesStoreAppChild(handle, shortcutAppId))
-                && GetWindowRect(handle, out var bounds))
-                windows.Add(new WindowSnapshot(handle, GetVisibleFrameBounds(handle, bounds), GetWindowCaption(handle), IsIconic(handle)));
-            return true;
-        }, IntPtr.Zero);
-        return windows.GroupBy(window => window.Handle).Select(group => group.First())
-            .OrderByDescending(window => !string.IsNullOrWhiteSpace(window.Title))
-            .ThenByDescending(window => window.Bounds.Width * (long)window.Bounds.Height)
-            .ToArray();
+            LauncherTargetType.FilePath => new(ResolveExecutablePath(entry.TargetPath), null),
+            LauncherTargetType.StoreApp => new(null, entry.TargetPath),
+            LauncherTargetType.BrowserAppShortcut => new(null, GetShortcutAppUserModelId(entry.TargetPath)),
+            _ => new(null, null)
+        };
+
+        public bool CanMatch => !string.IsNullOrWhiteSpace(Path) || !string.IsNullOrWhiteSpace(AppId);
+    }
+
+    // A scan lives for one discovery pass. Never retain process/window metadata between polls.
+    internal sealed class Scan
+    {
+        private readonly Dictionary<string, List<IntPtr>> _byPath = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, List<IntPtr>> _byApp = new(StringComparer.OrdinalIgnoreCase);
+
+        public Scan(IEnumerable<Target> targets)
+        {
+            foreach (var target in targets)
+            {
+                if (!string.IsNullOrWhiteSpace(target.Path)) _byPath.TryAdd(target.Path, []);
+                if (!string.IsNullOrWhiteSpace(target.AppId)) _byApp.TryAdd(target.AppId, []);
+            }
+            if (_byPath.Count + _byApp.Count == 0) return;
+            var paths = new Dictionary<uint, string?>();
+            EnumWindows((handle, unused) =>
+            {
+                if (!IsWindowVisible(handle)) return true;
+                if (_byPath.Count > 0)
+                {
+                    var pid = GetOwnerProcessId(handle);
+                    if (pid != 0 && !paths.ContainsKey(pid)) paths[pid] = GetProcessImagePath(pid);
+                    if (pid != 0 && paths[pid] is { } path && _byPath.TryGetValue(path, out var matches))
+                        matches.Add(handle);
+                }
+                if (_byApp.Count > 0)
+                {
+                    // Require the exact shell identity. A browser tab title is not an app ID.
+                    var appId = GetWindowAppUserModelId(handle);
+                    if (!string.IsNullOrWhiteSpace(appId))
+                    {
+                        if (_byApp.TryGetValue(appId, out var matches)) matches.Add(handle);
+                    }
+                    else EnumChildWindows(handle, (child, data) =>
+                    {
+                        var id = GetWindowAppUserModelId(child);
+                        if (id is not null && _byApp.TryGetValue(id, out var found) && !found.Contains(handle))
+                            found.Add(handle);
+                        return true;
+                    }, IntPtr.Zero);
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+
+        public IReadOnlyList<IntPtr> Handles(Target target)
+        {
+            if (target.Path is not null && _byPath.TryGetValue(target.Path, out var paths)) return paths;
+            if (target.AppId is not null && _byApp.TryGetValue(target.AppId, out var apps)) return apps;
+            return [];
+        }
+
+        public IEnumerable<WindowSnapshot> Snapshots(Target target)
+        {
+            var windows = new List<WindowSnapshot>();
+            foreach (var handle in Handles(target))
+                if (GetWindowRect(handle, out var bounds))
+                    windows.Add(new(handle, GetVisibleFrameBounds(handle, bounds), GetWindowCaption(handle), IsIconic(handle)));
+            return windows.OrderByDescending(window => !string.IsNullOrWhiteSpace(window.Title))
+                .ThenByDescending(window => window.Bounds.Width * (long)window.Bounds.Height);
+        }
+    }
+
+    public static IReadOnlyList<IntPtr> FindMatchingWindows(LauncherEntry entry)
+    {
+        var target = Target.Resolve(entry);
+        return new Scan([target]).Handles(target);
     }
 
     public static string? PlaceWindow(IntPtr handle, int xPercent, int yPercent, int widthPercent, int heightPercent)
@@ -131,7 +188,24 @@ public static class WindowActionService
             manager = (IVirtualDesktopManager)new VirtualDesktopManager();
             return manager.IsWindowOnCurrentVirtualDesktop(handle, out var onCurrentDesktop) >= 0 && onCurrentDesktop;
         }
-        catch { return true; }
+        catch { return false; }
+        finally { if (manager is not null) Marshal.ReleaseComObject(manager); }
+    }
+
+    public static bool IsOpen(IntPtr handle) => IsWindow(handle);
+
+    public static Guid? GetForegroundDesktopId() => GetVirtualDesktopId(GetForegroundWindow());
+
+    public static Guid? GetVirtualDesktopId(IntPtr handle)
+    {
+        if (!IsWindow(handle)) return null;
+        IVirtualDesktopManager? manager = null;
+        try
+        {
+            manager = (IVirtualDesktopManager)new VirtualDesktopManager();
+            return manager.GetWindowDesktopId(handle, out var id) >= 0 && id != Guid.Empty ? id : null;
+        }
+        catch { return null; }
         finally { if (manager is not null) Marshal.ReleaseComObject(manager); }
     }
 
@@ -165,7 +239,7 @@ public static class WindowActionService
     public static bool TryApply(LauncherEntry entry)
     {
         var previouslyHidden = TakeHiddenWindows(entry.Id);
-        previouslyHidden.RemoveAll(window => !IsWindow(window.Handle));
+        previouslyHidden.RemoveAll(window => !IsSameWindow(window));
         if (entry.ShortcutAction == ShortcutAction.Minimize && previouslyHidden.Count > 0)
         {
             RestoreWindows(previouslyHidden, activateFirst: true);
@@ -177,17 +251,8 @@ public static class WindowActionService
             return false;
         }
 
-        var executablePath = entry.TargetType is LauncherTargetType.FilePath or LauncherTargetType.BrowserAppShortcut ? ResolveExecutablePath(entry.TargetPath) : null;
-        var shortcutAppId = entry.TargetType == LauncherTargetType.BrowserAppShortcut ? GetShortcutAppUserModelId(entry.TargetPath) : null;
-        var windows = previouslyHidden.Where(window => IsWindow(window.Handle)).Select(window => window.Handle).ToList();
-        EnumWindows((handle, _) =>
-        {
-            if (!IsWindowVisible(handle)) return true;
-            if (MatchesTarget(handle, entry, executablePath, shortcutAppId)) windows.Add(handle);
-            else if (entry.TargetType == LauncherTargetType.StoreApp && MatchesStoreAppChild(handle, entry.TargetPath)) windows.Add(handle);
-            else if (entry.TargetType == LauncherTargetType.BrowserAppShortcut && !string.IsNullOrWhiteSpace(shortcutAppId) && MatchesStoreAppChild(handle, shortcutAppId)) windows.Add(handle);
-            return true;
-        }, IntPtr.Zero);
+        var windows = previouslyHidden.Select(window => window.Handle)
+            .Concat(FindMatchingWindows(entry)).Distinct().ToList();
 
         // Enumerable.All returns true for an empty collection. With no running
         // window, the caller must continue to launch the app instead of trying
@@ -230,7 +295,7 @@ public static class WindowActionService
         {
             foreach (var entry in HiddenWindows.ToArray())
             {
-                entry.Value.RemoveAll(window => !IsWindow(window.Handle) || IsWindowVisible(window.Handle));
+                entry.Value.RemoveAll(window => !IsSameWindow(window));
                 if (entry.Value.Count == 0) HiddenWindows.Remove(entry.Key);
             }
             return HiddenWindows.Values.SelectMany(windows => windows).ToArray();
@@ -253,7 +318,7 @@ public static class WindowActionService
             }
         }
 
-        if (hidden is not null && IsWindow(hidden.Handle))
+        if (hidden is not null && IsSameWindow(hidden))
         {
             ShowWindowAsync(hidden.Handle, SwRestore);
             SetForegroundWindow(hidden.Handle);
@@ -289,7 +354,7 @@ public static class WindowActionService
     private static void HideWindowsInTray(LauncherEntry entry, IEnumerable<IntPtr> windows)
     {
         var hidden = windows.Where(IsWindow).Distinct()
-            .Select(handle => new HiddenWindow(entry.Id, entry.Name, GetWindowCaption(handle), handle))
+            .Select(handle => new HiddenWindow(entry.Id, entry.Name, GetWindowCaption(handle), handle, GetOwnerProcessId(handle)))
             .ToList();
         foreach (var window in hidden) ShowWindowAsync(window.Handle, SwHide);
         if (hidden.Count == 0) return;
@@ -302,93 +367,32 @@ public static class WindowActionService
         }
     }
 
+    internal static uint GetOwnerProcessId(IntPtr handle)
+    {
+        GetWindowThreadProcessId(handle, out var processId);
+        return processId;
+    }
+
+    private static bool IsSameWindow(HiddenWindow window)
+        => window.ProcessId != 0 && IsWindow(window.Handle) && GetOwnerProcessId(window.Handle) == window.ProcessId;
+
     private static void RestoreWindows(IEnumerable<HiddenWindow> windows, bool activateFirst)
     {
-        var ordered = windows.Where(window => IsWindow(window.Handle)).ToArray();
+        var ordered = windows.Where(IsSameWindow).ToArray();
         foreach (var window in ordered) ShowWindowAsync(window.Handle, SwRestore);
         if (activateFirst && ordered.Length > 0) SetForegroundWindow(ordered[0].Handle);
-    }
-
-    private static bool MatchesStoreAppChild(IntPtr topLevelWindow, string appUserModelId)
-    {
-        var found = false;
-        EnumChildWindows(topLevelWindow, (child, _) =>
-        {
-            if (!string.Equals(GetWindowAppUserModelId(child), appUserModelId, StringComparison.OrdinalIgnoreCase)) return true;
-            found = true;
-            return false;
-        }, IntPtr.Zero);
-        return found;
-    }
-
-    private static bool MatchesTarget(IntPtr window, LauncherEntry entry, string? executablePath, string? shortcutAppId)
-    {
-        if (entry.TargetType == LauncherTargetType.StoreApp)
-        {
-            var appId = GetWindowAppUserModelId(window);
-            // Store/UWP apps can expose the app ID on a child HWND instead of the
-            // ApplicationFrameWindow. Some builds expose neither, but retain the
-            // configured app's top-level caption, which is also a useful fallback.
-            return string.Equals(appId, entry.TargetPath, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(GetWindowCaption(window), entry.Name, StringComparison.CurrentCultureIgnoreCase);
-        }
-        if (entry.TargetType == LauncherTargetType.BrowserAppShortcut)
-        {
-            var windowAppId = GetWindowAppUserModelId(window);
-            if (!string.IsNullOrWhiteSpace(shortcutAppId) && string.Equals(windowAppId, shortcutAppId, StringComparison.OrdinalIgnoreCase)) return true;
-            GetWindowThreadProcessId(window, out var browserProcessId);
-            if (browserProcessId == 0 || !IsBrowserProcessForShortcut(browserProcessId, executablePath)) return false;
-            var caption = GetWindowCaption(window);
-            return string.Equals(caption, entry.Name, StringComparison.CurrentCultureIgnoreCase)
-                || caption.Contains(entry.Name, StringComparison.CurrentCultureIgnoreCase);
-        }
-
-        GetWindowThreadProcessId(window, out var processId);
-        if (processId == 0) return false;
-        try
-        {
-            using var process = Process.GetProcessById((int)processId);
-            var runningPath = GetProcessImagePath(processId) ?? process.MainModule?.FileName;
-            if (runningPath is not null && executablePath is not null && string.Equals(Path.GetFullPath(runningPath), executablePath, StringComparison.OrdinalIgnoreCase)) return true;
-
-            // Shell launches, aliases, and protected processes can make Windows hide
-            // the full image path. The executable name remains available for many of
-            // those processes, so use it as a fallback for standard file targets.
-            var expectedName = Path.GetFileNameWithoutExtension(executablePath);
-            return !string.IsNullOrWhiteSpace(expectedName) && string.Equals(process.ProcessName, expectedName, StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
-    private static bool IsBrowserProcessForShortcut(uint processId, string? shortcutExecutablePath)
-    {
-        if (string.IsNullOrWhiteSpace(shortcutExecutablePath)) return false;
-        try
-        {
-            var processPath = GetProcessImagePath(processId);
-            if (processPath is null) return false;
-            if (string.Equals(Path.GetFullPath(processPath), shortcutExecutablePath, StringComparison.OrdinalIgnoreCase)) return true;
-            var targetName = Path.GetFileName(shortcutExecutablePath);
-            var processName = Path.GetFileName(processPath);
-            var proxyTarget = targetName.Equals("chrome_proxy.exe", StringComparison.OrdinalIgnoreCase)
-                || targetName.Equals("msedge_proxy.exe", StringComparison.OrdinalIgnoreCase);
-            var browserExecutable = processName.Equals("brave.exe", StringComparison.OrdinalIgnoreCase)
-                || processName.Equals("chrome.exe", StringComparison.OrdinalIgnoreCase)
-                || processName.Equals("msedge.exe", StringComparison.OrdinalIgnoreCase);
-            return proxyTarget && browserExecutable && string.Equals(Path.GetDirectoryName(processPath), Path.GetDirectoryName(shortcutExecutablePath), StringComparison.OrdinalIgnoreCase);
-        }
-        catch { return false; }
     }
 
     private static string? GetProcessImagePath(uint processId)
     {
         using var process = OpenProcess(ProcessQueryLimitedInformation, false, processId);
         if (process.IsInvalid) return null;
-        var buffer = new System.Text.StringBuilder(32768);
+        var buffer = new System.Text.StringBuilder(512);
         var size = (uint)buffer.Capacity;
+        if (QueryFullProcessImageName(process, 0, buffer, ref size)) return buffer.ToString();
+        if (Marshal.GetLastWin32Error() != 122) return null;
+        buffer.EnsureCapacity(32768);
+        size = (uint)buffer.Capacity;
         return QueryFullProcessImageName(process, 0, buffer, ref size) ? buffer.ToString() : null;
     }
 
@@ -473,6 +477,7 @@ public static class WindowActionService
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern void keybd_event(byte virtualKey, byte scanCode, uint flags, UIntPtr extraInfo);
@@ -494,6 +499,7 @@ public static class WindowActionService
     private interface IVirtualDesktopManager
     {
         [PreserveSig] int IsWindowOnCurrentVirtualDesktop(IntPtr topLevelWindow, [MarshalAs(UnmanagedType.Bool)] out bool onCurrentDesktop);
+        [PreserveSig] int GetWindowDesktopId(IntPtr topLevelWindow, out Guid desktopId);
     }
 
     [ComImport, Guid("AA509086-5CA9-4C25-8F95-589D3C07B48A"), ClassInterface(ClassInterfaceType.None)]

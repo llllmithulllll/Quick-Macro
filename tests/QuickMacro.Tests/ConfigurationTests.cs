@@ -175,6 +175,118 @@ public class ConfigurationTests
         finally { Directory.Delete(dir, true); }
     }
 
+    [Theory]
+    [InlineData(Keys.LControlKey)]
+    [InlineData(Keys.RShiftKey)]
+    [InlineData(Keys.F12)]
+    [InlineData(Keys.Control | Keys.N)]
+    public void Invalid_virtual_keys_cannot_be_registered(Keys key)
+        => Assert.NotNull(ShortcutRules.Validate(new ShortcutBinding { Control = true, Key = key }));
+
+    [Theory]
+    [InlineData("!App")]
+    [InlineData("Package!")]
+    [InlineData("Package!App extra")]
+    [InlineData("Package!App!Extra")]
+    public void Invalid_store_ids_are_rejected(string value)
+        => Assert.NotNull(ShortcutRules.ValidateEntry(new LauncherEntry { Name = "Store", TargetPath = value, TargetType = LauncherTargetType.StoreApp }));
+
+    [Fact]
+    public void Shortcut_conflict_check_includes_workspaces_and_ignores_self()
+    {
+        var binding = new ShortcutBinding { Alt = true, Key = Keys.A };
+        var workspace = new Workspace { Shortcut = binding };
+        var config = new AppConfiguration { Workspaces = [workspace] };
+        Assert.True(ShortcutRules.IsAssigned(config, Guid.NewGuid(), binding));
+        Assert.False(ShortcutRules.IsAssigned(config, workspace.Id, binding));
+        workspace.Enabled = false;
+        Assert.False(ShortcutRules.IsAssigned(config, Guid.NewGuid(), binding));
+    }
+
+    [Fact]
+    public void Load_disables_conflicts_and_preserves_original()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "QuickMacro.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var shortcut = new ShortcutBinding { Control = true, Key = Keys.B };
+            var first = new LauncherEntry { Name = "First", TargetPath = "first.exe", Shortcut = shortcut };
+            var second = new LauncherEntry { Name = "Second", TargetPath = "second.exe", Shortcut = shortcut };
+            var workspace = new Workspace { Name = "Work", Shortcut = shortcut, Items = [new WorkspaceItem { EntryId = first.Id }] };
+            var repo = new TestRepository(dir);
+            repo.Save(new AppConfiguration { Entries = [first, second], Workspaces = [workspace] });
+            var load = repo.Load();
+            Assert.NotNull(load.Warning);
+            Assert.True(load.Configuration.Entries[0].Enabled);
+            Assert.False(load.Configuration.Entries[1].Enabled);
+            Assert.False(load.Configuration.Workspaces.Single().Enabled);
+            Assert.Single(Directory.GetFiles(dir, "config.json.corrupt-*"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Load_preserves_valid_workspace_items_when_one_is_invalid()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "QuickMacro.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var entry = new LauncherEntry { Name = "Editor", TargetPath = "editor.exe" };
+            var workspace = new Workspace
+            {
+                Name = "Work", Shortcut = new ShortcutBinding { Control = true, Key = Keys.W },
+                Items = [new WorkspaceItem { EntryId = entry.Id }, new WorkspaceItem { EntryId = Guid.NewGuid() }]
+            };
+            var repo = new TestRepository(dir);
+            repo.Save(new AppConfiguration { Entries = [entry], Workspaces = [workspace] });
+            var loaded = repo.Load();
+            Assert.NotNull(loaded.Warning);
+            Assert.Single(loaded.Configuration.Workspaces.Single().Items);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Import_rejects_out_of_bounds_layout_and_future_schema()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "QuickMacro.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var entry = new LauncherEntry { Name = "Editor", TargetPath = "editor.exe" };
+            var workspace = new Workspace
+            {
+                Name = "Work", Shortcut = new ShortcutBinding { Control = true, Key = Keys.W },
+                Items = [new WorkspaceItem { EntryId = entry.Id, X = 80, Width = 50 }]
+            };
+            var repo = new TestRepository(dir);
+            repo.Save(new AppConfiguration { Entries = [entry], Workspaces = [workspace] });
+            Assert.Throws<InvalidDataException>(() => repo.Import(repo.FilePath));
+            repo.Save(new AppConfiguration { SchemaVersion = 99 });
+            Assert.Throws<InvalidDataException>(() => repo.Import(repo.FilePath));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Save_replaces_config_and_keeps_previous_version()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "QuickMacro.Tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var repo = new TestRepository(dir);
+            repo.Save(new AppConfiguration());
+            repo.Save(new AppConfiguration { Entries = [new LauncherEntry { Name = "Editor", TargetPath = "editor.exe" }] });
+            Assert.Single(repo.Load().Configuration.Entries);
+            Assert.Empty(repo.Import(repo.FilePath + ".bak")!.Entries);
+            Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     private sealed class TestRepository(string directory) : ConfigurationRepository
     {
         public override string DirectoryPath { get; } = directory;

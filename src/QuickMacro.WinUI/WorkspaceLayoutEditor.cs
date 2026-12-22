@@ -19,8 +19,10 @@ internal sealed class WorkspaceLayoutEditor : Grid
     private readonly Func<WorkspaceItem, string> _name;
     private readonly Canvas _canvas = new();
     private readonly Border _backdrop = new();
+    private readonly Dictionary<WorkspaceItem, (Border Card, TextBlock Size, Ellipse[] Dots)> _visuals = [];
     private WorkspaceItem? _active;
-    private Point _last;
+    private Point _dragStart;
+    private (int X, int Y, int Width, int Height) _startBounds;
     private int _edges;
     private double _screenLeft, _screenTop, _screenWidth, _screenHeight;
 
@@ -43,6 +45,7 @@ internal sealed class WorkspaceLayoutEditor : Grid
         _canvas.PointerMoved += OnPointerMoved;
         _canvas.PointerReleased += OnPointerReleased;
         _canvas.PointerCanceled += OnPointerReleased;
+        _canvas.PointerCaptureLost += (_, _) => { _active = null; _edges = 0; Render(); };
     }
 
     public void RefreshItems() => Render();
@@ -50,6 +53,7 @@ internal sealed class WorkspaceLayoutEditor : Grid
     private void Render()
     {
         if (_canvas.ActualWidth < 80 || _canvas.ActualHeight < 80) return;
+        _visuals.Clear();
         _canvas.Children.Clear();
         // Keep the desktop preview at a realistic monitor aspect ratio and center it
         // in the editor, instead of stretching it into a narrow/tall rectangle.
@@ -112,6 +116,8 @@ internal sealed class WorkspaceLayoutEditor : Grid
             Canvas.SetLeft(card, _screenLeft + _screenWidth * item.X / 100);
             Canvas.SetTop(card, _screenTop + _screenHeight * item.Y / 100);
             _canvas.Children.Add(card);
+            var size = (TextBlock)((StackPanel)card.Child).Children[1];
+            _visuals[item] = (card, size, new Ellipse[8]);
         }
         // Keep resize targets visible for every app so users can grab any edge
         // immediately, without first clicking to select its preview card.
@@ -132,11 +138,8 @@ internal sealed class WorkspaceLayoutEditor : Grid
 
     private void AddResizeHandles(WorkspaceItem item)
     {
-        var x = _screenLeft + _screenWidth * item.X / 100;
-        var y = _screenTop + _screenHeight * item.Y / 100;
-        var w = _screenWidth * item.Width / 100;
-        var h = _screenHeight * item.Height / 100;
-        foreach (var (px, py) in new[] { (x, y), (x + w / 2, y), (x + w, y), (x, y + h / 2), (x + w, y + h / 2), (x, y + h), (x + w / 2, y + h), (x + w, y + h) })
+        var dots = _visuals[item].Dots;
+        for (var i = 0; i < dots.Length; i++)
         {
             var dot = new Ellipse
             {
@@ -146,9 +149,33 @@ internal sealed class WorkspaceLayoutEditor : Grid
                 StrokeThickness = 1,
                 IsHitTestVisible = false
             };
-            Canvas.SetLeft(dot, px - 4);
-            Canvas.SetTop(dot, py - 4);
+            dots[i] = dot;
             _canvas.Children.Add(dot);
+        }
+        UpdateGeometry(item);
+    }
+
+    private void UpdateGeometry(WorkspaceItem item)
+    {
+        if (!_visuals.TryGetValue(item, out var visual)) return;
+        var x = _screenLeft + _screenWidth * item.X / 100;
+        var y = _screenTop + _screenHeight * item.Y / 100;
+        var w = _screenWidth * item.Width / 100;
+        var h = _screenHeight * item.Height / 100;
+        Canvas.SetLeft(visual.Card, x);
+        Canvas.SetTop(visual.Card, y);
+        if (visual.Card.Width != w || visual.Card.Height != h)
+        {
+            visual.Card.Width = w;
+            visual.Card.Height = h;
+            visual.Size.Text = $"{item.Width}% × {item.Height}%";
+        }
+        for (int i = 0, index = 0; i < 9; i++)
+        {
+            if (i == 4) continue;
+            var dot = visual.Dots[index++];
+            Canvas.SetLeft(dot, x + i % 3 * w / 2 - 4);
+            Canvas.SetTop(dot, y + i / 3 * h / 2 - 4);
         }
     }
 
@@ -158,7 +185,8 @@ internal sealed class WorkspaceLayoutEditor : Grid
         _active = _items.LastOrDefault(item => Contains(item, point));
         if (_active is null) { Render(); return; }
         _edges = FindEdges(_active, point);
-        _last = point;
+        _dragStart = point;
+        _startBounds = (_active.X, _active.Y, _active.Width, _active.Height);
         _canvas.CapturePointer(e.Pointer);
         e.Handled = true;
         Render();
@@ -166,12 +194,13 @@ internal sealed class WorkspaceLayoutEditor : Grid
 
     private void OnPointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (_active is null || !_canvas.PointerCaptures.Any(pointer => pointer.PointerId == e.Pointer.PointerId)) return;
+        if (_active is null || !(_canvas.PointerCaptures?.Any(pointer => pointer.PointerId == e.Pointer.PointerId) == true)) return;
         var point = e.GetCurrentPoint(_canvas).Position;
-        var dx = (point.X - _last.X) * 100 / _screenWidth;
-        var dy = (point.Y - _last.Y) * 100 / _screenHeight;
-        _last = point;
+        var dx = (point.X - _dragStart.X) * 100 / _screenWidth;
+        var dy = (point.Y - _dragStart.Y) * 100 / _screenHeight;
         var item = _active;
+        var previous = (item.X, item.Y, item.Width, item.Height);
+        (item.X, item.Y, item.Width, item.Height) = _startBounds;
         if (_edges == 0)
         {
             item.X = Clamp((int)Math.Round(item.X + dx), 0, 100 - item.Width);
@@ -179,13 +208,13 @@ internal sealed class WorkspaceLayoutEditor : Grid
             SnapMove(item);
         }
         else { Resize(item, (int)Math.Round(dx), (int)Math.Round(dy)); SnapResize(item); }
-        Render();
+        if (previous != (item.X, item.Y, item.Width, item.Height)) UpdateGeometry(item);
         e.Handled = true;
     }
 
     private void OnPointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        if (_canvas.PointerCaptures.Any(pointer => pointer.PointerId == e.Pointer.PointerId)) _canvas.ReleasePointerCapture(e.Pointer);
+        if ((_canvas.PointerCaptures?.Any(pointer => pointer.PointerId == e.Pointer.PointerId) == true)) _canvas.ReleasePointerCapture(e.Pointer);
         _active = null;
         _edges = 0;
         Render();
@@ -195,7 +224,7 @@ internal sealed class WorkspaceLayoutEditor : Grid
     {
         var l = _screenLeft + _screenWidth * item.X / 100;
         var t = _screenTop + _screenHeight * item.Y / 100;
-        return point.X >= l && point.X <= l + _screenWidth * item.Width / 100 && point.Y >= t && point.Y <= t + _screenHeight * item.Height / 100;
+        return point.X >= l - 5 && point.X <= l + _screenWidth * item.Width / 100 + 5 && point.Y >= t - 5 && point.Y <= t + _screenHeight * item.Height / 100 + 5;
     }
 
     private int FindEdges(WorkspaceItem item, Point point)
@@ -214,10 +243,10 @@ internal sealed class WorkspaceLayoutEditor : Grid
 
     private void Resize(WorkspaceItem item, int dx, int dy)
     {
-        if ((_edges & Left) != 0) { item.X = Clamp(item.X + dx, 0, item.X + item.Width - 8); item.Width = Clamp(item.Width - dx, 8, 100 - item.X); }
-        if ((_edges & Right) != 0) item.Width = Clamp(item.Width + dx, 8, 100 - item.X);
-        if ((_edges & Top) != 0) { item.Y = Clamp(item.Y + dy, 0, item.Y + item.Height - 8); item.Height = Clamp(item.Height - dy, 8, 100 - item.Y); }
-        if ((_edges & Bottom) != 0) item.Height = Clamp(item.Height + dy, 8, 100 - item.Y);
+        if ((_edges & Left) != 0) { var right = item.X + item.Width; item.X = Clamp(item.X + dx, 0, right - Math.Min(8, item.Width)); item.Width = right - item.X; }
+        if ((_edges & Right) != 0) item.Width = Clamp(item.Width + dx, Math.Min(8, item.Width), 100 - item.X);
+        if ((_edges & Top) != 0) { var bottom = item.Y + item.Height; item.Y = Clamp(item.Y + dy, 0, bottom - Math.Min(8, item.Height)); item.Height = bottom - item.Y; }
+        if ((_edges & Bottom) != 0) item.Height = Clamp(item.Height + dy, Math.Min(8, item.Height), 100 - item.Y);
     }
 
     private void SnapMove(WorkspaceItem moving)
@@ -270,10 +299,16 @@ internal sealed class WorkspaceLayoutEditor : Grid
 
     private static int NearestEdge(int value, IEnumerable<int> edges, int threshold)
     {
-        var matches = edges.Select(edge => (Edge: edge, Distance: Math.Abs(edge - value)))
-            .Where(candidate => candidate.Distance <= threshold)
-            .OrderBy(candidate => candidate.Distance).ToArray();
-        return matches.Length == 0 ? -1 : matches[0].Edge;
+        var best = -1;
+        foreach (var edge in edges)
+        {
+            int distance = Math.Abs(edge - value);
+            if (distance > threshold) continue;
+            best = edge;
+            threshold = distance - 1;
+            if (distance == 0) break;
+        }
+        return best;
     }
 
     private static int Clamp(int value, int min, int max) => Math.Max(min, Math.Min(value, max));

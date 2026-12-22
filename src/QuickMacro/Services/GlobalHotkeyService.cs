@@ -5,56 +5,72 @@ namespace QuickMacro.Services;
 
 public sealed class GlobalHotkeyService : IDisposable
 {
-    private readonly Form _owner;
-    private readonly Dictionary<int, Guid> _registrations = [];
+    private readonly Func<IntPtr> _handle;
+    private readonly Dictionary<int, (Guid Target, ShortcutBinding Binding)> _registrations = [];
+    private int _nextId = 0x5100;
     private const int WmHotkey = 0x0312;
-    private const uint ModAlt = 0x0001, ModControl = 0x0002, ModShift = 0x0004, ModWin = 0x0008, ModNoRepeat = 0x4000;
+    private const uint ModAlt = 1, ModControl = 2, ModShift = 4, ModWin = 8, ModNoRepeat = 0x4000;
 
-    public GlobalHotkeyService(Form owner) => _owner = owner;
+    public GlobalHotkeyService(Form owner) => _handle = () => owner.Handle;
+    public GlobalHotkeyService(IntPtr hwnd) => _handle = () => hwnd;
     public event Action<Guid>? Triggered;
     public event Action<string>? RegistrationFailed;
 
-    public void Replace(IEnumerable<LauncherEntry> entries, bool globallyEnabled)
-        => Replace(entries, [], globallyEnabled);
-
     public void Replace(IEnumerable<LauncherEntry> entries, IEnumerable<Workspace> workspaces, bool globallyEnabled)
     {
-        Clear();
-        if (!globallyEnabled) return;
-        var id = 0x5100;
-        foreach (var entry in entries.Where(e => e.Enabled && e.Shortcut is not null))
+        var desired = new Dictionary<Guid, ShortcutBinding>();
+        if (globallyEnabled)
         {
-            Register(entry.Id, entry.Name, entry.Shortcut!);
+            foreach (var entry in entries)
+                if (entry.Enabled && entry.Shortcut is not null) desired[entry.Id] = entry.Shortcut;
+            foreach (var workspace in workspaces)
+                if (workspace.Enabled && workspace.Shortcut is not null) desired[workspace.Id] = workspace.Shortcut;
         }
-        foreach (var workspace in workspaces.Where(w => w.Enabled && w.Shortcut is not null))
-            Register(workspace.Id, $"Workspace “{workspace.Name}”", workspace.Shortcut!);
-
-        void Register(Guid targetId, string name, ShortcutBinding shortcut)
+        foreach (var (id, registered) in _registrations.ToArray())
         {
-            var error = ShortcutRules.Validate(shortcut);
-            if (error is not null) { RegistrationFailed?.Invoke($"{name}: {error}"); return; }
+            if (desired.TryGetValue(registered.Target, out var binding) && binding.Equals(registered.Binding))
+            {
+                desired.Remove(registered.Target);
+                continue;
+            }
+            UnregisterHotKey(_handle(), id);
+            _registrations.Remove(id);
+        }
+        foreach (var (target, binding) in desired)
+        {
+            var error = ShortcutRules.Validate(binding);
+            if (error is not null) { RegistrationFailed?.Invoke($"{binding}: {error}"); continue; }
+            if (_registrations.Count >= 0xBFFF) { RegistrationFailed?.Invoke("Too many shortcuts."); break; }
+            int id;
+            do
+            {
+                id = _nextId++;
+                if (_nextId > 0xBFFF) _nextId = 1;
+            } while (_registrations.ContainsKey(id));
             uint mods = ModNoRepeat;
-            if (shortcut.Alt) mods |= ModAlt;
-            if (shortcut.Control) mods |= ModControl;
-            if (shortcut.Shift) mods |= ModShift;
-            if (shortcut.Windows) mods |= ModWin;
-            if (!RegisterHotKey(_owner.Handle, id, mods, (uint)shortcut.Key))
-                RegistrationFailed?.Invoke($"{name}: {shortcut} is already in use or unavailable. Choose a different shortcut.");
-            else _registrations[id] = targetId;
-            id++;
+            if (binding.Alt) mods |= ModAlt;
+            if (binding.Control) mods |= ModControl;
+            if (binding.Shift) mods |= ModShift;
+            if (binding.Windows) mods |= ModWin;
+            if (RegisterHotKey(_handle(), id, mods, (uint)binding.Key))
+                _registrations.Add(id, (target, binding));
+            else RegistrationFailed?.Invoke($"{binding} is already in use or unavailable.");
         }
     }
 
     public bool HandleMessage(ref Message message)
+        => message.Msg == WmHotkey && Dispatch(message.WParam.ToInt32());
+
+    public bool Dispatch(int id)
     {
-        if (message.Msg != WmHotkey || !_registrations.TryGetValue(message.WParam.ToInt32(), out var entryId)) return false;
-        Triggered?.Invoke(entryId);
+        if (!_registrations.TryGetValue(id, out var registered)) return false;
+        Triggered?.Invoke(registered.Target);
         return true;
     }
 
     public void Clear()
     {
-        foreach (var id in _registrations.Keys) UnregisterHotKey(_owner.Handle, id);
+        foreach (var id in _registrations.Keys) UnregisterHotKey(_handle(), id);
         _registrations.Clear();
     }
     public void Dispose() => Clear();

@@ -65,7 +65,7 @@ public sealed class MainForm : Form
         RefreshEntries();
         ThemeManager.Apply(this);
         if (loadWarning is not null) Shown += (_, _) => MessageBox.Show(this, loadWarning, "QuickMacro configuration", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        if (_config.Settings.StartMinimized || Environment.GetCommandLineArgs().Contains("--minimized", StringComparer.OrdinalIgnoreCase)) BeginInvoke(new Action(Hide));
+        if (_config.Settings.StartMinimized || Environment.GetCommandLineArgs().Contains("--minimized", StringComparer.OrdinalIgnoreCase)) Shown += (_, _) => Hide();
     }
 
     private void BuildUi()
@@ -117,7 +117,7 @@ public sealed class MainForm : Form
     private void RefreshEntries()
     {
         _entriesPanel.SuspendLayout();
-        _entriesPanel.Controls.Clear();
+        foreach (Control control in _entriesPanel.Controls.Cast<Control>().ToArray()) control.Dispose();
         _count.Text = _config.Entries.Count == 1 ? "1 shortcut" : $"{_config.Entries.Count} shortcuts";
         SetStatus(_config.Settings.EnableAllShortcuts ? "Shortcuts on" : "Shortcuts paused", _config.Settings.EnableAllShortcuts);
 
@@ -170,7 +170,12 @@ public sealed class MainForm : Form
         delete.Click += (_, _) => DeleteEntry(entry);
         run.Click += async (_, _) => await RunEntry(entry);
         edit.Click += (_, _) => EditEntry(entry);
-        toggle.Click += (_, _) => { entry.Enabled = !entry.Enabled; SaveAndRefresh(); };
+        toggle.Click += (_, _) =>
+        {
+            if (!entry.Enabled && ShortcutRules.IsAssigned(_config, entry.Id, entry.Shortcut))
+            { MessageBox.Show(this, "Choose a different global shortcut before enabling this app."); return; }
+            entry.Enabled = !entry.Enabled; SaveAndRefresh();
+        };
         commands.Controls.Add(run); commands.Controls.Add(edit); commands.Controls.Add(toggle); commands.Controls.Add(delete);
 
         layout.Controls.Add(appInfo, 0, 0); layout.Controls.Add(shortcutPanel, 1, 0);
@@ -204,13 +209,20 @@ public sealed class MainForm : Form
     private void EditEntry(LauncherEntry? existing)
     {
         using var dialog = new EntryDialog(existing);
-        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Entry is null) return;
+        dialog.RecordingChanged += SetRecording;
+        try { if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Entry is null) return; }
+        finally { ReRegister(); }
         if (dialog.Entry.Shortcut is not null && _config.Entries.Any(e => e.Id != dialog.Entry.Id && e.Enabled && dialog.Entry.Enabled && dialog.Entry.Shortcut.Equals(e.Shortcut))
             || dialog.Entry.Shortcut is not null && dialog.Entry.Enabled && _config.Workspaces.Any(w => w.Enabled && dialog.Entry.Shortcut.Equals(w.Shortcut)))
         {
             MessageBox.Show(this, "Another enabled app or workspace already uses this shortcut.", "Duplicate shortcut", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        if (existing is not null && dialog.Entry.TargetType == LauncherTargetType.WebsiteUrl && _config.Workspaces.Any(w => w.Items.Any(i => i.EntryId == existing.Id)))
+        {
+            MessageBox.Show(this, "Remove the app from its workspaces before changing it to a website."); return;
+        }
+        if (existing is not null) WindowActionService.RestoreHiddenWindowsForEntry(existing.Id);
         var index = _config.Entries.FindIndex(e => e.Id == dialog.Entry.Id);
         if (index >= 0) _config.Entries[index] = dialog.Entry; else _config.Entries.Add(dialog.Entry);
         SaveAndRefresh();
@@ -219,6 +231,7 @@ public sealed class MainForm : Form
     private void DeleteEntry(LauncherEntry entry)
     {
         if (MessageBox.Show(this, $"Remove {entry.Name} from QuickMacro?", "Remove app", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        WindowActionService.RestoreHiddenWindowsForEntry(entry.Id);
         _config.Entries.Remove(entry);
         foreach (var workspace in _config.Workspaces) workspace.Items.RemoveAll(item => item.EntryId == entry.Id);
         _config.Workspaces.RemoveAll(workspace => workspace.Items.Count == 0);
@@ -265,17 +278,19 @@ public sealed class MainForm : Form
     private void SaveAndRefresh()
     {
         try { _repository.Save(_config); ReRegister(); RefreshEntries(); ThemeManager.CurrentMode = string.IsNullOrWhiteSpace(_config.Settings.ThemeMode) ? "System" : _config.Settings.ThemeMode; ThemeManager.Apply(this); }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not save configuration", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception ex) { ReRegister(); RefreshEntries(); MessageBox.Show(this, ex.Message, "Could not save configuration", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
+    private void SetRecording(bool active) { if (active) _hotkeys.Clear(); else ReRegister(); }
     private void ReRegister() => _hotkeys.Replace(_config.Entries, _config.Workspaces, _config.Settings.EnableAllShortcuts);
     private void ToggleAll() { _config.Settings.EnableAllShortcuts = !_config.Settings.EnableAllShortcuts; SaveAndRefresh(); }
 
     private void Reload()
     {
         var result = _repository.Load();
+        WindowActionService.RestoreAllHiddenWindows();
         _config.Entries = result.Configuration.Entries; _config.Workspaces = result.Configuration.Workspaces; _config.Settings = result.Configuration.Settings;
-        SaveAndRefresh();
+        ReRegister(); RefreshEntries(); ThemeManager.CurrentMode = _config.Settings.ThemeMode; ThemeManager.Apply(this);
         if (result.Warning is not null) MessageBox.Show(this, result.Warning);
     }
 
@@ -283,21 +298,28 @@ public sealed class MainForm : Form
     {
         using var dialog = new SettingsDialog(_config.Settings, _startup.IsEnabled);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        _config.Settings = dialog.Settings;
-        try { _startup.SetEnabled(dialog.StartupEnabled); SaveAndRefresh(); }
-        catch (Exception ex) { MessageBox.Show(this, ex.Message, "Startup setting", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        var previous = _config.Settings;
+        try
+        {
+            _config.Settings = dialog.Settings;
+            _startup.SaveWithStartup(_repository, _config, dialog.StartupEnabled);
+        }
+        catch (Exception ex) { _config.Settings = previous; MessageBox.Show(this, ex.Message, "Startup setting", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        ReRegister(); RefreshEntries(); ThemeManager.CurrentMode = _config.Settings.ThemeMode; ThemeManager.Apply(this);
     }
 
     private void OpenWorkspaces()
     {
         using var dialog = new WorkspaceManagerDialog(_config.Workspaces, _config.Entries);
-        dialog.WorkspacesChanged += workspaces => { _config.Workspaces = workspaces.ToList(); SaveAndRefresh(); };
-        dialog.ShowDialog(this);
+        dialog.WorkspacesChanged += workspaces => { _config.Workspaces = workspaces.ToList(); try { _repository.Save(_config); } catch (Exception ex) { dialog.Close(); RefreshEntries(); MessageBox.Show(this, ex.Message); } };
+        dialog.RecordingChanged += SetRecording;
+        try { dialog.ShowDialog(this); } finally { ReRegister(); }
     }
 
     private void BackupRestore()
     {
-        using var menu = new ContextMenuStrip();
+        var menu = new ContextMenuStrip();
+        menu.Closed += (_, _) => menu.Dispose();
         menu.Items.Add("Export backup…", null, (_, _) =>
         {
             using var dialog = new SaveFileDialog { Filter = "QuickMacro configuration (*.json)|*.json", FileName = "QuickMacro-backup.json" };
@@ -306,7 +328,7 @@ public sealed class MainForm : Form
         menu.Items.Add("Restore backup…", null, (_, _) =>
         {
             using var dialog = new OpenFileDialog { Filter = "QuickMacro configuration (*.json)|*.json" };
-            if (dialog.ShowDialog(this) == DialogResult.OK) try { var config = _repository.Import(dialog.FileName)!; _config.Entries = config.Entries; _config.Workspaces = config.Workspaces; _config.Settings = config.Settings; SaveAndRefresh(); } catch (Exception ex) { MessageBox.Show(this, ex.Message, "Invalid backup", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            if (dialog.ShowDialog(this) == DialogResult.OK) try { var config = _repository.Import(dialog.FileName)!; _repository.Save(config); WindowActionService.RestoreAllHiddenWindows(); _config.Entries = config.Entries; _config.Workspaces = config.Workspaces; _config.Settings = config.Settings; ReRegister(); RefreshEntries(); ThemeManager.CurrentMode = _config.Settings.ThemeMode; ThemeManager.Apply(this); } catch (Exception ex) { MessageBox.Show(this, ex.Message, "Invalid backup", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         });
         menu.Show(Cursor.Position);
     }
@@ -335,7 +357,7 @@ public sealed class MainForm : Form
     }
 
     private void ExitApp() { _allowExit = true; Close(); }
-    protected override void WndProc(ref Message message) { if (_hotkeys.HandleMessage(ref message)) return; base.WndProc(ref message); }
+    protected override void WndProc(ref Message message) { if (_hotkeys is not null && _hotkeys.HandleMessage(ref message)) return; base.WndProc(ref message); }
     protected override void OnFormClosing(FormClosingEventArgs e) { if (!_allowExit && _config.Settings.MinimizeToTray && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } base.OnFormClosing(e); }
-    protected override void OnFormClosed(FormClosedEventArgs e) { WindowActionService.RestoreAllHiddenWindows(); _hotkeys.Dispose(); _tray.Visible = false; _tray.Dispose(); base.OnFormClosed(e); }
+    protected override void OnFormClosed(FormClosedEventArgs e) { _launcher.StopAndRestoreWindows(); _hotkeys.Dispose(); _tray.Visible = false; _tray.Dispose(); base.OnFormClosed(e); }
 }
