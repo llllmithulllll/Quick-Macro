@@ -138,18 +138,6 @@ public static partial class WindowActionService
         BringWindowToTop(handle);
     }
 
-    /// <summary>Creates and switches to a Windows virtual desktop using the built-in Win+Ctrl+D shortcut.</summary>
-    public static void CreateAndSwitchToNewVirtualDesktop()
-    {
-        const byte vkLWin = 0x5B, vkControl = 0x11, vkD = 0x44;
-        keybd_event(vkLWin, 0, 0, UIntPtr.Zero);
-        keybd_event(vkControl, 0, 0, UIntPtr.Zero);
-        keybd_event(vkD, 0, 0, UIntPtr.Zero);
-        keybd_event(vkD, 0, KeyEventKeyUp, UIntPtr.Zero);
-        keybd_event(vkControl, 0, KeyEventKeyUp, UIntPtr.Zero);
-        keybd_event(vkLWin, 0, KeyEventKeyUp, UIntPtr.Zero);
-    }
-
     public static void ActivateWindow(IntPtr handle)
     {
         if (!IsWindow(handle)) return;

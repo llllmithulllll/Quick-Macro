@@ -89,26 +89,18 @@ public sealed class WorkspaceService(LauncherService launcher)
         var entriesById = entries.ToDictionary(entry => entry.Id);
         var resolved = new Dictionary<WorkspaceItem, WindowActionService.Target>();
         var members = new Dictionary<IntPtr, Member>();
-        _sessions.Remove(workspace);
         var usedWindows = new HashSet<IntPtr>();
         var windowsToPlace = new List<(IntPtr Handle, WorkspaceItem Item, string Name)>();
 
         Guid? createdDesktop = null;
         if (workspace.OpenOnNewDesktop)
         {
-            var previousDesktop = WindowActionService.GetForegroundDesktopId();
-            WindowActionService.CreateAndSwitchToNewVirtualDesktop();
-            // Give Explorer time to create the desktop and finish switching before
-            // app matching or launching starts.
-            await Task.Delay(900);
-            var current = WindowActionService.GetForegroundDesktopId();
-            if (current.HasValue && previousDesktop.HasValue)
-            {
-                if (current == previousDesktop) return ["Windows did not switch to a new desktop; no apps were launched."];
-                createdDesktop = current;
-            }
+            var result = await WindowActionService.CreateDesktopAsync();
+            if (result.Error is not null) return [result.Error];
+            createdDesktop = result.Desktop;
         }
 
+        _sessions.Remove(workspace);
         bool IsEligibleWindow(IntPtr handle) => !currentDesktopOnly ||
             (WindowActionService.IsOnCurrentVirtualDesktop(handle) &&
                 (!createdDesktop.HasValue || WindowActionService.GetVirtualDesktopId(handle) == createdDesktop));
