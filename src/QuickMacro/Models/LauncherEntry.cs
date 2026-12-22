@@ -65,12 +65,33 @@ public sealed class Workspace
 
 public enum WorkspaceRepeatAction { Launch, MinimizeRestore, CloseApps, CloseAppsAndDesktop }
 
+// Preserve the measured edges until the user edits the corresponding tile.
+public sealed record CapturedFrame(int Left, int Top, int Right, int Bottom, int AreaWidth, int AreaHeight)
+{
+    private static int Scale(int edge, int from, int to) => (int)Math.Round((double)edge * to / from);
+
+    public Rectangle? Bounds(Rectangle area)
+    {
+        if (AreaWidth <= 0 || AreaHeight <= 0 || Left < 0 || Top < 0 || Right > AreaWidth ||
+            Bottom > AreaHeight || Right <= Left || Bottom <= Top) return null;
+        return Rectangle.FromLTRB(area.Left + Scale(Left, AreaWidth, area.Width),
+            area.Top + Scale(Top, AreaHeight, area.Height), area.Left + Scale(Right, AreaWidth, area.Width),
+            area.Top + Scale(Bottom, AreaHeight, area.Height));
+    }
+}
+
 // Coordinates are percentages of the primary display's working area (0–100).
 public sealed class WorkspaceItem
 {
     // Empty means this app belongs only to the workspace; otherwise it refers to an app entry.
     public Guid EntryId { get; set; }
     public LauncherEntry? Target { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CapturedFrame? Capture { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IntPtr LiveWindow { get; set; }
+    public CapturedFrame? UneditedCapture() =>
+        Capture?.Bounds(new Rectangle(0, 0, 100, 100)) == new Rectangle(X, Y, Width, Height) ? Capture : null;
     public int X { get; set; }
     public int Y { get; set; }
     public int Width { get; set; } = 50;

@@ -3,7 +3,7 @@ using QuickMacro.Models;
 
 namespace QuickMacro.Services;
 
-public static class WindowActionService
+public static partial class WindowActionService
 {
     public sealed record HiddenWindow(Guid EntryId, string EntryName, string WindowTitle, IntPtr Handle, uint ProcessId);
     public sealed record WindowSnapshot(IntPtr Handle, Rectangle Bounds, string Title, bool IsMinimized);
@@ -90,7 +90,7 @@ public static class WindowActionService
         return new Scan([target]).Handles(target);
     }
 
-    public static string? PlaceWindow(IntPtr handle, int xPercent, int yPercent, int widthPercent, int heightPercent)
+    public static string? PlaceWindow(IntPtr handle, int xPercent, int yPercent, int widthPercent, int heightPercent, CapturedFrame? capture = null)
     {
         if (!IsWindow(handle)) return "The app window closed before it could be arranged.";
         var area = Screen.PrimaryScreen?.WorkingArea ?? Screen.FromHandle(handle).WorkingArea;
@@ -99,6 +99,8 @@ public static class WindowActionService
         width = Math.Min(width, area.Width); height = Math.Min(height, area.Height);
         var x = area.Left + Math.Min((int)Math.Round(area.Width * Math.Clamp(xPercent, 0, 99) / 100d), area.Width - width);
         var y = area.Top + Math.Min((int)Math.Round(area.Height * Math.Clamp(yPercent, 0, 99) / 100d), area.Height - height);
+        if (capture?.Bounds(area) is { Width: > 0, Height: > 0 } exact)
+            (x, y, width, height) = (exact.X, exact.Y, exact.Width, exact.Height);
         ShowWindow(handle, SwRestore);
         GetWindowRect(handle, out var outerBefore);
         var visibleBefore = GetVisibleFrameBounds(handle, outerBefore);

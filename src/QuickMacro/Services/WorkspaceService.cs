@@ -128,8 +128,19 @@ public sealed class WorkspaceService(LauncherService launcher)
             var entry = item.Target ?? entriesById[item.EntryId];
             try
             {
-                var window = initial.Snapshots(target).Select(snapshot => snapshot.Handle).FirstOrDefault(handle =>
-                    !usedWindows.Contains(handle) && IsEligibleWindow(handle));
+                var matches = initial.Snapshots(target).Where(s => !usedWindows.Contains(s.Handle)
+                    && IsEligibleWindow(s.Handle));
+                if (item.Capture is not null)
+                {
+                    // Prefer the captured frame while it lives. After restart use proximity, never document titles.
+                    var area = Screen.PrimaryScreen?.WorkingArea ?? Rectangle.Empty;
+                    var frame = item.Capture.Bounds(area) ?? Rectangle.Empty;
+                    matches = matches.Where(s => !string.IsNullOrWhiteSpace(s.Title))
+                        .OrderByDescending(s => s.Handle == item.LiveWindow)
+                        .ThenBy(s => s.IsMinimized)
+                        .ThenBy(s => Math.Abs((long)s.Bounds.Left - frame.Left) + Math.Abs((long)s.Bounds.Top - frame.Top));
+                }
+                var window = matches.Select(s => s.Handle).FirstOrDefault();
                 if (window == IntPtr.Zero)
                 {
                     await launcher.LaunchAsync(entry, preventDuplicates: false, forceLaunch: true);
@@ -184,7 +195,7 @@ public sealed class WorkspaceService(LauncherService launcher)
             {
                 if (!StillOwned(handle))
                 { placementErrors[handle] = $"{name}: switched away from the workspace desktop."; continue; }
-                var error = WindowActionService.PlaceWindow(handle, item.X, item.Y, item.Width, item.Height);
+                var error = WindowActionService.PlaceWindow(handle, item.X, item.Y, item.Width, item.Height, item.UneditedCapture());
                 if (error is null) placementErrors.Remove(handle);
                 else placementErrors[handle] = $"{name}: {error}";
             }
@@ -195,10 +206,11 @@ public sealed class WorkspaceService(LauncherService launcher)
         // Put workspace windows above unrelated windows after apps have completed
         // their own startup and layout changes. Activate the first configured app
         // last so the workspace opens with a predictable foreground window.
-        foreach (var (handle, _, _) in windowsToPlace.AsEnumerable().Reverse())
+        var foregroundFirst = items.Any(i => i.Capture is not null) ? windowsToPlace.AsEnumerable().Reverse().ToList() : windowsToPlace;
+        foreach (var (handle, _, _) in foregroundFirst.AsEnumerable().Reverse())
             if (StillOwned(handle)) WindowActionService.RaiseWindow(handle);
-        if (windowsToPlace.Count > 0 && StillOwned(windowsToPlace[0].Handle))
-            WindowActionService.ActivateWindow(windowsToPlace[0].Handle);
+        if (windowsToPlace.Count > 0 && StillOwned(foregroundFirst[0].Handle))
+            WindowActionService.ActivateWindow(foregroundFirst[0].Handle);
 
         var placed = windowsToPlace.Where(w => !placementErrors.ContainsKey(w.Handle) && StillOwned(w.Handle))
             .Select(w => members[w.Handle]).ToArray();

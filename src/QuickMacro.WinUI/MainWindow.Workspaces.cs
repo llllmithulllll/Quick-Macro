@@ -108,8 +108,7 @@ public sealed partial class MainWindow
         foreach (var entry in App.Configuration.Entries.Where(entry => entry.TargetType != LauncherTargetType.WebsiteUrl))
             candidates.Add((entry.Name, entry.Id, null));
         foreach (var item in original?.Items.Where(item => item.EntryId == Guid.Empty && item.Target is not null) ?? [])
-            if (!candidates.Any(candidate => candidate.Target?.TargetPath.Equals(item.Target!.TargetPath, StringComparison.OrdinalIgnoreCase) == true))
-                candidates.Add((item.Target!.Name, Guid.Empty, CopyWorkspaceTarget(item.Target)));
+            candidates.Add((item.Target!.Name, Guid.Empty, CopyWorkspaceTarget(item.Target)));
         try
         {
             foreach (var choice in (await InstalledAppCatalog.GetInstalledAppsAsync()).Where(choice => choice.TargetType != LauncherTargetType.WebsiteUrl))
@@ -125,48 +124,40 @@ public sealed partial class MainWindow
         var placementItems = new List<WorkspaceItem>();
         foreach (var candidate in candidates)
         {
-            var existing = original?.Items.FirstOrDefault(item => candidate.EntryId != Guid.Empty ? item.EntryId == candidate.EntryId : item.EntryId == Guid.Empty && (item.Target?.TargetPath.Equals(candidate.Target?.TargetPath, StringComparison.OrdinalIgnoreCase) ?? false));
-            var item = new WorkspaceItem { EntryId = candidate.EntryId, Target = candidate.EntryId == Guid.Empty ? CopyWorkspaceTarget(candidate.Target) : null, X = existing?.X ?? 0, Y = existing?.Y ?? 0, Width = existing?.Width ?? 100, Height = existing?.Height ?? 100 };
+            var existing = original?.Items.FirstOrDefault(item => candidate.EntryId != Guid.Empty ? item.EntryId == candidate.EntryId : item.EntryId == Guid.Empty && item.Target?.Id == candidate.Target?.Id);
+            var item = new WorkspaceItem { EntryId = candidate.EntryId, Target = candidate.EntryId == Guid.Empty ? CopyWorkspaceTarget(candidate.Target) : null, Capture = existing?.Capture, LiveWindow = existing?.LiveWindow ?? IntPtr.Zero, X = existing?.X ?? 0, Y = existing?.Y ?? 0, Width = existing?.Width ?? 100, Height = existing?.Height ?? 100 };
             if (existing is not null) placementItems.Add(item);
             appChecks.Children.Add(new CheckBox { Content = candidate.Name, Tag = item, IsChecked = existing is not null });
         }
+        if (original is not null)
+        {
+            int Index(WorkspaceItem i) => original.Items.FindIndex(t => i.EntryId != Guid.Empty
+                ? t.EntryId == i.EntryId : t.Target?.Id == i.Target?.Id);
+            placementItems.Sort((a, b) => Index(a).CompareTo(Index(b)));
+        }
         var preview = new WorkspaceLayoutEditor(placementItems, item => item.EntryId != Guid.Empty ? candidates.FirstOrDefault(candidate => candidate.EntryId == item.EntryId).Name ?? "App" : item.Target?.Name ?? "App");
         var selectedCount = new TextBlock { Opacity = .7, VerticalAlignment = VerticalAlignment.Center };
-        bool batching = false;
+        bool batching = false, manualLayout = original is not null;
         void UpdateSelectedCount() => selectedCount.Text = $"{placementItems.Count} selected";
         void WireAppChoice(CheckBox box)
         {
             box.Checked += (_, _) =>
             {
-                if (box.Tag is not WorkspaceItem item || placementItems.Contains(item)) return;
+                if (batching || box.Tag is not WorkspaceItem item || placementItems.Contains(item)) return;
                 if (placementItems.Count >= 144) { box.IsChecked = false; selectedCount.Text = "Layout full"; return; }
-                if (original is null) placementItems.Add(item);
+                if (!manualLayout) placementItems.Add(item);
                 else WorkspaceLayout.Add(placementItems, item);
-                if (batching) return;
-                if (original is null) WorkspaceLayout.Arrange(placementItems);
+                if (!manualLayout) WorkspaceLayout.Arrange(placementItems);
                 preview.RefreshItems();
                 UpdateSelectedCount();
             };
             box.Unchecked += (_, _) =>
             {
-                if (box.Tag is not WorkspaceItem item || !placementItems.Remove(item) || batching) return;
-                if (original is null) WorkspaceLayout.Arrange(placementItems);
+                if (batching || box.Tag is not WorkspaceItem item || !placementItems.Remove(item)) return;
+                if (!manualLayout) WorkspaceLayout.Arrange(placementItems);
                 preview.RefreshItems();
                 UpdateSelectedCount();
             };
-        }
-        void SelectMany(bool enable)
-        {
-            batching = true;
-            try
-            {
-                foreach (var box in appChecks.Children.OfType<CheckBox>())
-                    if (!enable || box.Visibility == Visibility.Visible) box.IsChecked = enable;
-            }
-            finally { batching = false; }
-            if (original is null) WorkspaceLayout.Arrange(placementItems);
-            preview.RefreshItems();
-            UpdateSelectedCount();
         }
         foreach (var box in appChecks.Children.OfType<CheckBox>())
             WireAppChoice(box);
@@ -178,11 +169,59 @@ public sealed partial class MainWindow
                 box.Visibility = box.Content?.ToString()?.Contains(search.Text, StringComparison.CurrentCultureIgnoreCase) != false ? Visibility.Visible : Visibility.Collapsed;
         };
         var selectionActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var selectAll = new Button { Content = "Select visible" };
-        selectAll.Click += (_, _) => SelectMany(true);
+        void ReplaceLayout(List<WorkspaceItem> captured)
+        {
+            search.Text = "";
+            batching = true;
+            try
+            {
+                var choices = new Dictionary<string, Queue<CheckBox>>(StringComparer.OrdinalIgnoreCase);
+                var entries = App.Configuration.Entries.ToLookup(e => e.Id);
+                foreach (var box in appChecks.Children.OfType<CheckBox>())
+                {
+                    box.IsChecked = false;
+                    var item = (WorkspaceItem)box.Tag;
+                    var entry = item.Target ?? entries[item.EntryId].FirstOrDefault();
+                    if (entry is not null && string.IsNullOrWhiteSpace(entry.Arguments))
+                    {
+                        if (!choices.TryGetValue(entry.TargetPath, out var queue))
+                            choices[entry.TargetPath] = queue = new();
+                        queue.Enqueue(box);
+                    }
+                }
+                placementItems.Clear();
+                manualLayout = captured.Count > 0;
+                foreach (var window in captured)
+                {
+                    var target = window.Target!;
+                    if (!choices.TryGetValue(target.TargetPath, out var queue) || !queue.TryDequeue(out var box))
+                    {
+                        box = new CheckBox { Content = target.Name, Tag = window };
+                        WireAppChoice(box);
+                        appChecks.Children.Insert(0, box);
+                    }
+                    var item = (WorkspaceItem)box.Tag;
+                    item.Capture = window.Capture;
+                    item.LiveWindow = window.LiveWindow;
+                    (item.X, item.Y, item.Width, item.Height) = (window.X, window.Y, window.Width, window.Height);
+                    placementItems.Add(item);
+                    box.IsChecked = true;
+                }
+            }
+            finally { batching = false; }
+            preview.RefreshItems();
+            UpdateSelectedCount();
+        }
+        var capture = new Button { Content = "Capture windows" };
+        capture.Click += (_, _) =>
+        {
+            var windows = WindowActionService.CaptureWindows();
+            if (windows.Count == 0) { selectedCount.Text = "No windows found"; return; }
+            ReplaceLayout(windows);
+        };
         var clearSelection = new Button { Content = "Clear" };
-        clearSelection.Click += (_, _) => SelectMany(false);
-        selectionActions.Children.Add(selectAll);
+        clearSelection.Click += (_, _) => ReplaceLayout([]);
+        selectionActions.Children.Add(capture);
         selectionActions.Children.Add(clearSelection);
         var browse = new Button { Content = "Browse for an app…", HorizontalAlignment = HorizontalAlignment.Stretch };
         browse.Click += async (_, _) =>
@@ -229,7 +268,7 @@ public sealed partial class MainWindow
         Grid.SetColumn(selectedCount, 1); appHeading.Children.Add(selectedCount);
         var appPanel = new StackPanel { Spacing = 7 };
         appPanel.Children.Add(appHeading);
-        appPanel.Children.Add(new TextBlock { Text = "Choose configured or installed apps for this workspace.", Opacity = .7, TextWrapping = TextWrapping.Wrap, FontSize = 12 });
+        appPanel.Children.Add(new TextBlock { Text = "Capture replaces the selection with visible apps on your primary screen. You can also choose apps manually.", Opacity = .7, TextWrapping = TextWrapping.Wrap, FontSize = 12 });
         appPanel.Children.Add(search);
         appPanel.Children.Add(selectionActions);
         appPanel.Children.Add(browse);
@@ -268,11 +307,11 @@ public sealed partial class MainWindow
         var dialog = new ContentDialog { Title = original is null ? "Create workspace" : "Edit workspace", Content = new ScrollViewer { Content = fields, MaxHeight = Math.Max(360, Content.XamlRoot.Size.Height - 130), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled }, PrimaryButtonText = "Save workspace", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary, FullSizeDesired = true, Width = workspaceDialogWidth, MaxWidth = workspaceDialogWidth, XamlRoot = Content.XamlRoot };
         dialog.RequestedTheme = Navigation.RequestedTheme;
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        var selected = appChecks.Children.OfType<CheckBox>().Where(box => box.IsChecked == true).Select(box => (WorkspaceItem)box.Tag).ToList();
+        var selected = placementItems;
         if (string.IsNullOrWhiteSpace(name.Text) || binding is null || selected.Count == 0) { await ShowMessage("Workspace incomplete", "Enter a name, set a shortcut, and select at least one app."); return; }
         if (ShortcutRules.IsAssigned(App.Configuration, original?.Id ?? Guid.Empty, binding, original?.Enabled ?? true)) { await ShowMessage("Shortcut already assigned", "Choose a shortcut not used by an enabled app or workspace."); return; }
         var workspace = new Workspace { Id = original?.Id ?? Guid.NewGuid() }; workspace.Name = name.Text.Trim(); workspace.Shortcut = binding; workspace.Enabled = original?.Enabled ?? true; workspace.OpenOnNewDesktop = openOnNewDesktop.IsChecked == true; workspace.RepeatAction = (WorkspaceRepeatAction)Math.Clamp(repeatAction.SelectedIndex, 0, 3);
-        workspace.Items = selected.Select(item => new WorkspaceItem { EntryId = item.EntryId, Target = item.Target, X = item.X, Y = item.Y, Width = item.Width, Height = item.Height }).ToList();
+        workspace.Items = selected.Select(item => new WorkspaceItem { EntryId = item.EntryId, Target = item.Target, Capture = item.UneditedCapture(), LiveWindow = item.LiveWindow, X = item.X, Y = item.Y, Width = item.Width, Height = item.Height }).ToList();
         if (original is null) App.Configuration.Workspaces.Add(workspace);
         else App.Configuration.Workspaces[App.Configuration.Workspaces.IndexOf(original)] = workspace;
         SaveConfiguration(); RefreshHotkeys(); ShowWorkspaces();
