@@ -24,6 +24,12 @@ WizardStyle=modern
 [Files]
 Source: "..\artifacts\publish\win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[INI]
+Filename: "{app}\QuickMacro.installed"; Section: "Setup"; Key: "Version"; String: "{#AppVersion}"
+
+[UninstallDelete]
+Type: files; Name: "{app}\QuickMacro.installed"
+
 [Icons]
 Name: "{group}\QuickMacro"; Filename: "{app}\{#AppExe}"
 Name: "{userdesktop}\QuickMacro"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
@@ -33,3 +39,10 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch QuickMacro"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Flags: nowait; Check: IsInAppUpdate
+
+[Code]
+function IsInAppUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:QMUPDATE|0}') = '1');
+end;

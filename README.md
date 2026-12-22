@@ -60,7 +60,7 @@ From a Windows machine with the .NET 8 SDK, run `packaging\Publish-Windows.ps1`.
 
 ### Updates and window matching
 
-Use **Settings → Check for updates** to query GitHub for stable releases. This is a manual check. The app opens the releases page on request and never runs downloaded files. CI previews and beta versions are excluded from the stable comparison.
+Use **Settings → Updates → Check for updates** and choose **Update and restart**. QuickMacro downloads the Windows x64 installer from this repository, verifies its size and GitHub SHA-256 digest, then upgrades in place and reopens. User configuration is kept separately. The checksum checks file integrity. Installers are unsigned. Stable installations check the latest stable release. Preview installations also consider recent CI and beta releases. Portable ZIP users should download the new ZIP manually. Older builds need a one-time installation of an updater-enabled setup EXE.
 
 A workspace repeat shortcut acts on the windows successfully placed during this session. Its first use after startup, reload, or editing the workspace launches and arranges the layout. Other windows of the same app are left alone during repeat actions. Browser shortcuts require a matching shell app ID for window management. Shortcuts without an ID can still launch, but are skipped in layouts. Adding an app to an existing layout uses empty space first, then splits a large tile. When neither is possible the editor rearranges the grid. The editor allows up to 144 tiles at the minimum automatic grid size.
 

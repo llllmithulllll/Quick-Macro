@@ -26,6 +26,7 @@ public partial class App : Microsoft.UI.Xaml.Application
             Environment.Exit(0);
             return;
         }
+        UpdateService.CleanDownloads();
         var load = Repository.Load();
         Configuration = load.Configuration;
         LoadWarning = load.Warning;

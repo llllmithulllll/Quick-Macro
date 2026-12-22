@@ -49,8 +49,14 @@ public sealed partial class MainWindow
         var export = new Button { Content = "Export backup…" }; export.Click += async (_, _) => await ExportBackup();
         var restore = new Button { Content = "Restore backup…" }; restore.Click += async (_, _) => await ImportBackup();
         backup.Children.Add(export); backup.Children.Add(restore); backupContent.Children.Add(backup);
-        AddUpdateCheck(backupContent);
         backupCard.Child = backupContent; AddTile(tiles, backupCard, 2);
+        var updates = Card();
+        updates.Margin = new Thickness(0);
+        var updateContent = new StackPanel { Spacing = 12 };
+        updateContent.Children.Add(new TextBlock { Text = "Updates", FontSize = 17, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        AddUpdateCheck(updateContent);
+        updates.Child = updateContent;
+        AddTile(tiles, updates, 3);
         page.Children.Add(tiles); PageHost.Children.Add(PageScroll(page));
     }
 
